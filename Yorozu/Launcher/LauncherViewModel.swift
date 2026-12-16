@@ -293,6 +293,7 @@ final class LauncherViewModel {
     private let clipboardImageDecoder: any ClipboardImageDecoding
     @ObservationIgnored private let clipboardImageCache = NSCache<NSUUID, CGImage>()
     private var detailSelectionStartedAt: TimeInterval?
+    @ObservationIgnored private var defaultApplications: [LaunchableApplication] = []
     private var rootDefaultResults: [CommandResult] = []
     private var clipboardDefaultResults: [CommandResult] = []
     private var snippetDefaultResults: [CommandResult] = []
@@ -2256,31 +2257,17 @@ final class LauncherViewModel {
                 return rootEmptyQueryComparator(lhs, rhs)
             }
         }
-        return Array(sorted.prefix(20))
+        return Array(sorted.prefix(SearchScorer.rootResultLimit))
     }
 
     private func rootEmptyQueryComparator(
         _ lhs: CommandResult,
         _ rhs: CommandResult
     ) -> Bool {
-        let lhsPreference = rootPreference(for: lhs)
-        let rhsPreference = rootPreference(for: rhs)
-        if lhsPreference.isPinned != rhsPreference.isPinned {
-            return lhsPreference.isPinned
-        }
-        if lhsPreference.isPinned,
-           lhsPreference.pinnedAt != rhsPreference.pinnedAt {
-            return (lhsPreference.pinnedAt ?? .distantFuture)
-                < (rhsPreference.pinnedAt ?? .distantFuture)
-        }
-        if lhsPreference.lastLaunchedAt != rhsPreference.lastLaunchedAt {
-            return (lhsPreference.lastLaunchedAt ?? .distantPast)
-                > (rhsPreference.lastLaunchedAt ?? .distantPast)
-        }
-        if lhsPreference.launchCount != rhsPreference.launchCount {
-            return lhsPreference.launchCount > rhsPreference.launchCount
-        }
-        return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        SearchScorer.precedesForEmptyQuery(
+            (rootPreference(for: lhs), lhs.title),
+            (rootPreference(for: rhs), rhs.title)
+        )
     }
 
     private func rootPreference(for result: CommandResult) -> LauncherPreference {
@@ -2346,6 +2333,7 @@ final class LauncherViewModel {
 
     private func apply(snapshot: CatalogSnapshot) {
         installedApplications = snapshot.applications
+        defaultApplications = snapshot.defaultApplications
         rebuildRootDefaultResults()
         indexCount = snapshot.applications.count
         lastIndexedAt = snapshot.lastIndexedAt ?? lastIndexedAt
@@ -2356,9 +2344,10 @@ final class LauncherViewModel {
     }
 
     private func rebuildRootDefaultResults() {
+        // Adding features can only displace applications from the same ranked prefix.
         rootDefaultResults = rootResults(
             query: "",
-            applications: installedApplications
+            applications: defaultApplications
         )
     }
 
@@ -2549,7 +2538,7 @@ final class LauncherViewModel {
             title: application.primaryName,
             subtitle: application.subtitle,
             icon: .application(application.canonicalURL),
-            score: SearchScorer.totalScore(for: application, query: query) ?? 0,
+            score: query.isEmpty ? 0 : SearchScorer.totalScore(for: application, query: query) ?? 0,
             isPinned: application.preference.isPinned,
             payload: .application(application)
         )

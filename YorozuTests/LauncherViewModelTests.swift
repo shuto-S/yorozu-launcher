@@ -933,6 +933,39 @@ final class LauncherViewModelTests: XCTestCase {
         )
     }
 
+    func testRootMixesFeaturesWithTopApplicationsWithoutTruncatingSearchIndex() async throws {
+        let apps = (1...30).map { index in
+            DiscoveredApplication(
+                id: ApplicationIdentity(rawValue: "bundle:com.example.\(index)"),
+                bundleIdentifier: "com.example.\(index)",
+                canonicalURL: URL(fileURLWithPath: "/Applications/AAA \(index).app"),
+                displayName: "AAA \(index)",
+                localizedName: nil,
+                version: nil,
+                normalizedSearchText: "aaa \(index)",
+                rootPriority: 1
+            )
+        }
+        let fixture = try makeFixture(launcherShouldFail: false, applications: apps)
+        var pinned = LauncherPreference.empty
+        pinned.isPinned = true
+        try await fixture.store.savePreference(identity: apps[29].id, preference: pinned)
+        var recent = LauncherPreference.empty
+        recent.lastLaunchedAt = Date()
+        try await fixture.store.savePreference(
+            identity: FeatureCommand.snippets.preferenceIdentity, preference: recent
+        )
+
+        let model = fixture.viewModel
+        model.start()
+        try await waitUntil {
+            model.installedApplications.count == apps.count && model.results.contains { $0.title == "Snippets" }
+        }
+        XCTAssertEqual(model.results.map(\.title), ["AAA 30", "Snippets"] + (1...18).map { "AAA \($0)" })
+        model.query = "AAA 29"
+        try await waitUntil { model.results.first?.title == "AAA 29" }
+    }
+
     func testShortcutPresentationResetsRootSelectionAfterEscapeDismissal() async throws {
         let fixture = try makeFixture(launcherShouldFail: false)
         fixture.viewModel.start()

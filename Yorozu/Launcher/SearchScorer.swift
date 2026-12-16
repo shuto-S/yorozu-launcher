@@ -1,6 +1,11 @@
 import Foundation
 
 enum SearchScorer {
+    nonisolated static let rootResultLimit = 20
+    private nonisolated static let exactMatchScore = 1_000
+    private nonisolated static let bundlePenalty = 100
+    private typealias ScoredApplication = (app: LaunchableApplication, text: Int, total: Int)
+
     private struct QueryPlan {
         let value: String
         let tokens: [String]
@@ -19,42 +24,76 @@ enum SearchScorer {
         applications: [LaunchableApplication],
         query: String,
         now: Date = Date(),
-        limit: Int = 20
+        limit: Int = rootResultLimit
     ) -> [LaunchableApplication] {
+        guard limit > 0 else { return [] }
         let queryPlan = QueryPlan(query)
         if queryPlan.value.isEmpty {
-            return Array(applications.sorted(by: emptyQueryComparator).prefix(limit))
+            return rankedPrefix(applications, limit: limit, match: { $0 }) { lhs, rhs in
+                precedesForEmptyQuery((lhs.preference, lhs.primaryName), (rhs.preference, rhs.primaryName))
+            }
         }
 
-        let scored = applications.compactMap { application -> (LaunchableApplication, Int, Int)? in
+        return rankedPrefix(applications, limit: limit, match: { application -> ScoredApplication? in
             guard let textScore = bestTextScore(for: application, query: queryPlan) else {
                 return nil
             }
             let behaviorScore = behaviorBonus(for: application.preference, now: now)
-            return (application, textScore, behaviorScore)
+            return (application, textScore, textScore + behaviorScore)
+        }) { lhs, rhs in
+            if lhs.total != rhs.total { return lhs.total > rhs.total }
+            if lhs.text != rhs.text { return lhs.text > rhs.text }
+            if lhs.app.preference.isPinned != rhs.app.preference.isPinned {
+                return lhs.app.preference.isPinned
+            }
+            if lhs.app.preference.lastLaunchedAt != rhs.app.preference.lastLaunchedAt {
+                return (lhs.app.preference.lastLaunchedAt ?? .distantPast)
+                    > (rhs.app.preference.lastLaunchedAt ?? .distantPast)
+            }
+            if lhs.app.preference.launchCount != rhs.app.preference.launchCount {
+                return lhs.app.preference.launchCount > rhs.app.preference.launchCount
+            }
+            let nameComparison = lhs.app.primaryName.localizedStandardCompare(rhs.app.primaryName)
+            if nameComparison != .orderedSame { return nameComparison == .orderedAscending }
+            return lhs.app.canonicalURL.path < rhs.app.canonicalURL.path
+        }
+        .map(\.app)
+    }
+
+    private nonisolated static func rankedPrefix<Match>(
+        _ applications: [LaunchableApplication],
+        limit: Int,
+        match: (LaunchableApplication) -> Match?,
+        by precedes: (Match, Match) -> Bool
+    ) -> [Match] {
+        // Full-list callers (e.g. the alias picker) should not pay for repeated insertions.
+        guard limit <= rootResultLimit else {
+            return Array(applications.compactMap(match).sorted(by: precedes).prefix(limit))
         }
 
-        return scored.sorted { lhs, rhs in
-            let lhsTotal = lhs.1 + lhs.2
-            let rhsTotal = rhs.1 + rhs.2
-            if lhsTotal != rhsTotal { return lhsTotal > rhsTotal }
-            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
-            if lhs.0.preference.isPinned != rhs.0.preference.isPinned {
-                return lhs.0.preference.isPinned
+        var best: [Match] = []
+        best.reserveCapacity(limit)
+        for application in applications {
+            guard let candidate = match(application) else { continue }
+            if best.count == limit {
+                guard precedes(candidate, best[limit - 1]) else { continue }
+                best.removeLast()
             }
-            if lhs.0.preference.lastLaunchedAt != rhs.0.preference.lastLaunchedAt {
-                return (lhs.0.preference.lastLaunchedAt ?? .distantPast)
-                    > (rhs.0.preference.lastLaunchedAt ?? .distantPast)
+
+            // Insert after equal candidates, preserving the stable order of sorted().prefix().
+            var low = 0
+            var high = best.count
+            while low < high {
+                let mid = (low + high) / 2
+                if precedes(candidate, best[mid]) {
+                    high = mid
+                } else {
+                    low = mid + 1
+                }
             }
-            if lhs.0.preference.launchCount != rhs.0.preference.launchCount {
-                return lhs.0.preference.launchCount > rhs.0.preference.launchCount
-            }
-            let nameComparison = lhs.0.primaryName.localizedStandardCompare(rhs.0.primaryName)
-            if nameComparison != .orderedSame { return nameComparison == .orderedAscending }
-            return lhs.0.canonicalURL.path < rhs.0.canonicalURL.path
+            best.insert(candidate, at: low)
         }
-        .prefix(limit)
-        .map(\.0)
+        return best
     }
 
     nonisolated static func totalScore(
@@ -90,9 +129,9 @@ enum SearchScorer {
         return textScore + behaviorBonus(for: preference, now: now)
     }
 
-    private nonisolated static func emptyQueryComparator(
-        _ lhs: LaunchableApplication,
-        _ rhs: LaunchableApplication
+    nonisolated static func precedesForEmptyQuery(
+        _ lhs: (preference: LauncherPreference, title: String),
+        _ rhs: (preference: LauncherPreference, title: String)
     ) -> Bool {
         if lhs.preference.isPinned != rhs.preference.isPinned {
             return lhs.preference.isPinned
@@ -109,7 +148,7 @@ enum SearchScorer {
         if lhs.preference.launchCount != rhs.preference.launchCount {
             return lhs.preference.launchCount > rhs.preference.launchCount
         }
-        return lhs.primaryName.localizedStandardCompare(rhs.primaryName) == .orderedAscending
+        return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
     }
 
     private nonisolated static func bestTextScore(
@@ -127,9 +166,11 @@ enum SearchScorer {
                 bestScore = max(bestScore ?? Int.min, aliasScore + 25)
             }
         }
+        // Even an exact bundle identifier cannot improve a name prefix or a stronger match.
+        if let bestScore, bestScore >= exactMatchScore - bundlePenalty { return bestScore }
         if let bundleField = application.bundleSearchField,
            let bundleScore = score(candidate: bundleField, query: query) {
-            bestScore = max(bestScore ?? Int.min, bundleScore - 100)
+            bestScore = max(bestScore ?? Int.min, bundleScore - bundlePenalty)
         }
         return bestScore
     }
@@ -139,7 +180,7 @@ enum SearchScorer {
         query: QueryPlan
     ) -> Int? {
         guard !candidate.value.isEmpty, !query.value.isEmpty else { return nil }
-        if candidate.value == query.value { return 1_000 }
+        if candidate.value == query.value { return exactMatchScore }
         if candidate.value.hasPrefix(query.value) { return 900 }
 
         if query.tokens.count > 1,

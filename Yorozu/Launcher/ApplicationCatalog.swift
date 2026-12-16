@@ -189,6 +189,7 @@ actor ApplicationCatalog {
     private func snapshot(message: String?) -> CatalogSnapshot {
         CatalogSnapshot(
             applications: applications,
+            defaultApplications: SearchScorer.rank(applications: applications, query: ""),
             lastIndexedAt: lastIndexedAt,
             storageAvailable: storageAvailable,
             message: message

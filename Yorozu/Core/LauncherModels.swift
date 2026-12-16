@@ -99,6 +99,7 @@ struct ApplicationSearchField: Hashable, Sendable {
 
 struct CatalogSnapshot: Sendable {
     let applications: [LaunchableApplication]
+    let defaultApplications: [LaunchableApplication]
     let lastIndexedAt: Date?
     let storageAvailable: Bool
     let message: String?

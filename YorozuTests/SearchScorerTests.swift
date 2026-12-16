@@ -141,6 +141,37 @@ final class SearchScorerTests: XCTestCase {
         XCTAssertEqual(results.map(\.primaryName), ["Pinned", "Recent", "Unused"])
     }
 
+    func testBoundedSearchMatchesFullRankingIncludingTiesAndLateMatches() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let applications = (0..<80).map { index in
+            var preference = LauncherPreference.empty
+            // Same name and score, distinguishable by alias even at the cutoff.
+            preference.alias = index == 79 ? "app" : "shortcut \(index)"
+            preference.isPinned = index == 78
+            preference.lastLaunchedAt = index == 77 ? now : nil
+            return application(name: "App \(index % 5)", preference: preference)
+        }
+
+        for query in ["", "app", "App 3", "shortcut", "no match"] {
+            let full = SearchScorer.rank(
+                applications: applications, query: query, now: now, limit: applications.count
+            )
+            for limit in [0, 1, 20] {
+                let bounded = SearchScorer.rank(
+                    applications: applications, query: query, now: now, limit: limit
+                )
+                XCTAssertEqual(bounded, Array(full.prefix(limit)), "query: \(query), limit: \(limit)")
+            }
+        }
+    }
+
+    func testBundleMatchCanStillBeatAWeakerNameMatch() {
+        let app = application(name: "Editor")
+        XCTAssertEqual(SearchScorer.totalScore(for: app, query: "editor"), 1_000)
+        XCTAssertEqual(SearchScorer.totalScore(for: app, query: "test.editor"), 900)
+        XCTAssertEqual(SearchScorer.totalScore(for: app, query: "test"), 800)
+    }
+
     func testSearchP95StaysUnderThirtyMillisecondsWithTwoThousandApplications() {
         let applications = (0..<2_000).map { application(name: "Application \($0)") }
         for _ in 0..<10 {
